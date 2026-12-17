@@ -1,0 +1,789 @@
+"""
+This is the final iteration of code for our project
+Please feel free to make any adjustments and read the comments as they will
+fill u in on the logic
+"""
+import numpy as np
+import matplotlib
+from matplotlib.animation import PillowWriter
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+import matplotlib.colors as mcolors
+from matplotlib.animation import FuncAnimation
+from matplotlib.colors import ListedColormap, BoundaryNorm
+from matplotlib.patches import Circle
+from matplotlib.lines import Line2D
+
+
+def main():
+    import os
+    print("Saving to:", os.getcwd())
+    def make_group_colors(j_groups):
+        cmap = plt.get_cmap('tab10')
+        return [cmap(i % cmap.N) for i in range(j_groups)]
+    UNCLAIMED_COLOR = 'whitesmoke'
+
+    Home_seed = 4
+    simulation_seed = 4
+    """
+    def initial_home_ranges(j_groups, lattice_size, rmin, rmax, seed=None):
+        if not isinstance(j_groups, int) or j_groups <=0:
+            raise ValueError("There must be greater than zero groups")
+        if rmin <= 0:
+            raise ValueError("Rmin must be greater than zero")
+        if rmax <= 0:
+            raise ValueError("Rmax must be greater than zero")
+        if rmin > rmax:
+            raise ValueError("Rmax must be greater than Rmin")
+
+        rng = np.random.default_rng(seed)
+        Lx, Ly = lattice_size
+
+        if Lx<= 0 or Ly <=0:
+            raise ValueError("Lattice dimensions must be positive")
+        if rmax > Lx / 2 or rmax > Ly / 2:
+            raise ValueError("rmax is too large: circles may not fit inside the lattice.")
+
+        c_n = []
+        radii = []
+
+        for _ in range(j_groups):
+            r = rng.uniform(rmin, rmax) # This allows a given radius to be chosen from a uniform distribution between rmin and rmax
+
+            # These two lines simply make sure we stay away from the boundary of our lattice
+            x = rng.integers(int(np.ceil(r)), int(np.floor(Lx - r)) + 1)
+            y = rng.integers(int(np.ceil(r)), int(np.floor(Ly - r)) + 1)
+
+            # now we just create the lists
+            c_n.append((x,y))
+            radii.append(r)
+
+        return c_n, radii
+    """
+
+    def individual_position_initial(c_n, radii, N, seed=None):
+        """
+        We wanted to randomize where the ith individual in the jth group starts
+        within it's initial home range.
+
+        List of parameters:
+        c_n = [(x1,y1), (x2,y2), ...]
+        radii = [r1, r2, ...]
+        N - [N1, N2,..., N_n]
+
+        :return:
+        positions[j][i] = (x,y) for i-th individual in j-th group
+        """
+        rng = np.random.default_rng(seed)
+        n_groups = len(c_n)
+
+        if len(radii) != n_groups:
+            raise ValueError("Radii must have length equal to number of groups")
+
+        # Ensures that we actually have the same amount of radii for the amount of home ranges
+        if len(N) != n_groups:
+            raise ValueError("Length of N must be equal to number of groups") # Similar reasoning just to ensure we have j groups
+
+        positions = []
+
+        for n_j in N:
+            if not isinstance(n_j, int) or n_j <= 0:
+                raise ValueError("Must be positive number of individuals in j-th group")
+
+        for j in range(n_groups):
+            cx, cy = c_n[j] # getting the center of the group
+            R = radii[j] # same
+            group_positions =[]
+
+            for _ in range(N[j]):
+                u = rng.uniform(0,1)
+                r = R * np.sqrt(u) # this gives r in [0,R] for a given R = radii[j]
+
+                theta = rng.uniform(0,2*np.pi) # allows us to point anywhere within the circle
+
+                x = cx + r * np.cos(theta) # for both x and y, our circle is centered at some c, thus any point x, y can be found within the unit circle via cos(theta) and sin(theta)
+                y = cy + r * np.sin(theta)
+
+                group_positions.append((x,y))
+
+            positions.append(group_positions)
+
+        return positions
+    def initial_territory_from_home_ranges(centers, radii, lattice_size, seed=None):
+        """
+        Build the initial territory directly from the initial circular home ranges.
+
+        Each group j initially owns all lattice cells whose centers lie inside
+        the disk centered at c_j with radius r_j.
+
+        If multiple groups claim the same cell, break ties randomly.
+        """
+        Lx, Ly = lattice_size
+        eta_zero = -1 * np.ones((Lx, Ly), dtype=int)
+        claims = {}
+        rng = np.random.default_rng(seed)
+
+        for j, ((cx, cy), r) in enumerate(zip(centers, radii)):
+            for x in range(Lx):
+                for y in range(Ly):
+                    if (x - cx) ** 2 + (y - cy) ** 2 <= r ** 2:
+                        claims.setdefault((x, y), []).append(j)
+
+        for cell, claimers in claims.items():
+            if len(claimers) == 1:
+                eta_zero[cell] = claimers[0]
+            else:
+                eta_zero[cell] = rng.choice(claimers)
+
+        return eta_zero
+
+    # We are simply seeing at which lattice point the individual is at
+    def get_cell(positions, lattice_size):
+        Lx, Ly = lattice_size
+        x,y = positions
+
+        xi = int(np.clip(round(x), 0, Lx - 1))
+        yi = int(np.clip(round(y), 0, Ly - 1))
+
+        return xi, yi
+
+
+    def territory_owner(eta, positions, lattice_size):
+        xi, yi = get_cell(positions, lattice_size)
+        return eta[xi, yi]
+
+
+    def movement_individuals(positions, centers, eta_prior, epsilon, f_func, dt,
+                             sigmas, lattice_size, seed=None):
+        """
+        This function is to define how the individuals move, essentially implement
+
+        if eta_{m-1}(X_m^{j,i}) = j, delta = epsilon
+        else use delta = f(epsilon, X_m^{j,i})
+        ...
+        """
+
+        rng = np.random.default_rng(seed)
+        Lx, Ly = lattice_size
+        n_groups = len(positions)
+
+        new_positions=[]
+
+        for j in range(n_groups):
+            cx, cy = centers[j]
+            group_new_positions = []
+
+            for i, (x,y) in enumerate(positions[j]):
+                owner = territory_owner(eta_prior, (x, y), lattice_size)
+
+                if owner == j:
+                    delta = epsilon
+                else:
+                    delta = f_func(epsilon, (x, y))
+
+                drift_x = delta * (cx - x)
+                drift_y = delta * (cy - y)
+
+                xi = rng.normal(0.0, 1.0, size = 2) # xi ~ Normal distribution (0,1)
+                sigma = sigmas[j][i] # every sigma is different depending on the i-th individual in the j-th group
+
+                x_new = x + drift_x * dt + sigma * np.sqrt(dt) * xi[0]
+                y_new = y + drift_y * dt + sigma * np.sqrt(dt) * xi[1]
+
+                x_new = np.clip(x_new, 0, Lx - 1)
+                y_new = np.clip(y_new, 0, Ly - 1) # We are staying within the bounds
+
+                group_new_positions.append((x_new, y_new))
+
+            new_positions.append(group_new_positions)
+
+        return new_positions
+
+
+    def update_territory(eta_current, positions_new, lattice_size, seed=None):
+        """
+        This is where the tie-breaker comes into place
+        """
+
+        rng = np.random.default_rng(seed)
+        Lx, Ly = lattice_size
+
+        cell_claimed = {}
+
+        for j, group_positions in enumerate(positions_new):
+            for pos in group_positions:
+                cell = get_cell(pos, lattice_size)
+                cell_claimed.setdefault(cell, []).append(j)
+
+        B = [set() for _ in range(len(positions_new))]
+
+        for cell, claimers in cell_claimed.items():
+            if len(claimers) == 1:
+                B[claimers[0]].add(cell)
+            else:
+                winner = rng.choice(claimers)
+                B[winner].add(cell)
+
+        eta_current = eta_current.copy()
+
+        all_claimed_cells = set()
+        for B_j in B:
+            all_claimed_cells |= B_j
+
+        # we now gotta remove all the newly claimed cells
+        for cell in all_claimed_cells:
+            eta_current[cell] = -1
+
+        for j, B_j in enumerate(B):
+            for cell in B_j:
+                eta_current[cell] = j
+
+        return eta_current
+    """
+    TESTING BLOCK 
+    """
+    j_groups = 5
+    lattice_size = (100, 100)
+
+    centers = [(40, 40), (60, 40), (40, 60), (60, 60), (50, 50)]
+    radii = [5, 5, 5, 5, 6]
+    N = [8, 8, 8, 8, 18]
+
+    sigmas = [
+        [0.8] * N[0],
+        [0.8] * N[1],
+        [0.8] * N[2],
+        [0.8] * N[3],
+        [1.6] * N[4]
+    ]
+
+    T = 1000
+    dt = 0.1
+    epsilon = 0.02
+
+    def f_func(epsilon, x):
+        return 10 * epsilon
+    """
+    centers, radii = initial_home_ranges(j_groups, lattice_size, rmin, rmax, seed=Home_seed)
+    """
+    GROUP_COLORS = make_group_colors(j_groups)
+
+    def simulate_system(centers, radii, N, lattice_size, T, dt, epsilon, f_func, sigmas, seed=None):
+        """
+        This is the main simulation loop for the entire system
+        """
+
+        rng = np.random.default_rng(seed)
+        positions = individual_position_initial(centers, radii, N, seed=rng.integers(10**9))
+
+        eta_zero = initial_territory_from_home_ranges(centers, radii, lattice_size, seed=rng.integers(10**9))
+        territory_snapshots = {0: eta_zero.copy()}
+        eta_prior = eta_zero.copy()
+        eta_current = eta_zero.copy()
+
+        n_groups = len(centers)
+        Lx, Ly = lattice_size
+
+        visit_counts = np.zeros((n_groups, Lx, Ly), dtype = int)    # Here we are actually seeing how many times we visit a lattice point
+
+        group_means_initial = []
+        for j, group_positions in enumerate(positions):
+            xs = [p[0] for p in group_positions]
+            ys = [p[1] for p in group_positions]
+            group_means_initial.append((np.mean(xs), np.mean(ys)))
+
+        group_mean_history = [group_means_initial]
+
+        for j, group_positions in enumerate(positions):
+            for pos in group_positions:
+                cell = get_cell(pos, lattice_size)
+                visit_counts[j][cell] +=1
+
+        trajectory_history = [positions]
+        territory_history = [eta_zero]
+
+        path_history = []
+        for j in range(len(N)):
+            group_paths = []
+            for i in range(N[j]):
+                group_paths.append([positions[j][i]])
+            path_history.append(group_paths)
+
+        # safeguard in case we have
+        if len(sigmas) != len(N):
+            raise ValueError("sigmas must have one list per group")
+
+        for j in range(len(N)):
+            if len(sigmas[j]) != N[j]:
+                raise ValueError(f"sigmas[{j}] must have length N[{j}]")
+
+        for m in range(T):
+            positions_new = movement_individuals(positions, centers, eta_prior, epsilon, f_func, dt, sigmas, lattice_size, seed = rng.integers(10**9))
+            eta_next = update_territory(eta_current, positions_new, lattice_size, seed=rng.integers(10**9))
+
+            # To actually update visit counts
+            for j, group_positions in enumerate(positions_new):
+                for pos in group_positions:
+                    cell = get_cell(pos, lattice_size)
+                    visit_counts[j][cell] += 1
+
+            # Computing group means as requested
+            group_means_this_step = []
+            for j, group_positions in enumerate(positions_new):
+                xs = [p[0] for p in group_positions]
+                ys = [p[1] for p in group_positions]
+                group_means_this_step.append((np.mean(xs), np.mean(ys)))
+
+            group_mean_history.append(group_means_this_step)
+
+            # This is just a way to change how much you wanna increase each time step by in the animation
+            if (m+1) % 50 == 0:
+                territory_snapshots[m+1] = eta_next.copy()
+
+            for j in range(len(N)):
+                for i in range(N[j]):
+                    path_history[j][i].append(positions_new[j][i])
+
+            trajectory_history.append(positions_new)
+            territory_history.append(eta_next)
+
+            positions = positions_new
+            eta_prior = eta_current
+            eta_current = eta_next
+
+
+        return trajectory_history, territory_history, visit_counts, path_history, territory_snapshots, group_mean_history
+
+    def get_territory_cmap(n_groups):
+        cmap = ListedColormap([UNCLAIMED_COLOR] + GROUP_COLORS)
+        bounds = np.arange(-1.5, n_groups + 0.5, 1)
+        norm = BoundaryNorm(bounds, cmap.N)
+        return cmap, norm
+
+    def get_visit_cmap():
+        cmap = plt.cm.viridis.copy()
+        cmap.set_bad('white')
+        return cmap
+
+    def plot_visit_heatmaps(visit_counts):
+        n_groups = visit_counts.shape[0]
+        cmap = get_visit_cmap()
+
+        for j in range(n_groups):
+            values = visit_counts[j].astype(float)
+            masked_values = np.ma.masked_where(values == 0, values)
+
+            plt.figure(figsize=(6, 5))
+            plt.imshow(
+                masked_values.T,
+                origin='lower',
+                aspect='equal',
+                interpolation='nearest',
+                cmap=cmap
+            )
+            plt.colorbar(label='Visit count')
+            plt.title(f'Visit Frequency Heatmap: Group {j + 1}')
+            plt.xlabel('x')
+            plt.ylabel('y')
+            plt.show()
+
+    def plot_territory_snapshots(territory_snapshots):
+        """
+        We take snapshots of the territories
+        """
+        snapshot_times = sorted(territory_snapshots.keys())
+        cmap, norm = get_territory_cmap(len(GROUP_COLORS))
+
+        for t in snapshot_times:
+            eta = territory_snapshots[t]
+
+            plt.figure(figsize=(6, 5))
+            plt.imshow(
+                eta.T,
+                origin='lower',
+                aspect='equal',
+                interpolation='nearest',
+                cmap=cmap,
+                norm=norm
+            )
+            ticks = [-1] + list(range(len(GROUP_COLORS)))
+            labels = ['Unclaimed'] + [f'Group {j + 1}' for j in range(len(GROUP_COLORS))]
+            cbar = plt.colorbar(ticks=ticks)
+            cbar.set_ticklabels(labels)
+            plt.title(f'Territory at t={t}')
+            plt.xlabel('x')
+            plt.ylabel('y')
+            """
+            plt.show()
+            """
+    def plot_particle_paths(path_history, centers, radii, lattice_size):
+        plt.figure(figsize=(7, 7))
+        ax = plt.gca()
+
+        # draw initial home-range circles
+        for j, ((cx, cy), r) in enumerate(zip(centers, radii)):
+            circle = Circle(
+                (cx, cy), r,
+                fill=False,
+                edgecolor=GROUP_COLORS[j],
+                linewidth=2,
+                linestyle='--'
+            )
+            ax.add_patch(circle)
+
+        # draw paths
+        for j, group_paths in enumerate(path_history):
+            color = GROUP_COLORS[j]
+            for i, path in enumerate(group_paths):
+                xs = [pos[0] for pos in path]
+                ys = [pos[1] for pos in path]
+
+                plt.plot(
+                    xs, ys,
+                    linewidth=1,
+                    alpha=0.4,
+                    color=color,
+                    label=f'Group {j + 1}' if i == 0 else None
+                )
+                plt.scatter(xs[0], ys[0], s=25, marker='o', color=color)
+                plt.scatter(xs[-1], ys[-1], s=50, marker='x', color=color)
+
+        plt.xlim(0, lattice_size[0])
+        plt.ylim(0, lattice_size[1])
+        plt.gca().set_aspect('equal')
+        plt.xlabel('x')
+        plt.ylabel('y')
+        plt.title('Individual Paths with Initial Territories')
+
+        group_handles = [
+            Line2D([0], [0], color=GROUP_COLORS[j], lw=2, label=f'Group {j + 1}')
+            for j in range(len(GROUP_COLORS))
+        ]
+
+        # marker legend (start/end)
+        marker_handles = [
+            Line2D([0], [0], marker='o', color='black', linestyle='None', label='Start'),
+            Line2D([0], [0], marker='x', color='black', linestyle='None', label='End')
+        ]
+
+        plt.legend(
+            handles=group_handles + marker_handles,
+            loc='upper left',
+            bbox_to_anchor=(1.02, 1.0)
+        )
+
+        plt.tight_layout()
+        plt.show()
+
+    def plot_group_mean_paths(group_mean_history):
+        n_groups = len(group_mean_history[0])
+
+        plt.figure(figsize=(7, 7))
+
+        all_x = []
+        all_y = []
+
+        for j in range(n_groups):
+            color = GROUP_COLORS[j]
+
+            xs = [group_mean_history[t][j][0] for t in range(len(group_mean_history))]
+            ys = [group_mean_history[t][j][1] for t in range(len(group_mean_history))]
+
+            all_x.extend(xs)
+            all_y.extend(ys)
+
+            # trajectory line
+            plt.plot(
+                xs, ys,
+                linewidth=2.5,
+                color=color,
+                alpha=0.5,
+                label=f'Group {j + 1} mean',
+                zorder=3
+            )
+
+            # START point (bold circle)
+            plt.scatter(
+                xs[0], ys[0],
+                s=100,
+                marker='o',
+                facecolor=color,
+                edgecolor='black',
+                linewidth=1.5,
+                zorder=5
+            )
+
+            # END point (bold X with halo)
+            plt.scatter(xs[-1], ys[-1], s=100, marker='x', color='white', linewidth=4, zorder=5)
+            plt.scatter(xs[-1], ys[-1], s=100, marker='x', color=color, linewidth=2.5, zorder=6)
+
+        # --- AUTO ZOOM (balanced square view) ---
+        x_min, x_max = min(all_x), max(all_x)
+        y_min, y_max = min(all_y), max(all_y)
+
+        range_max = max(x_max - x_min, y_max - y_min)
+
+        x_center = (x_min + x_max) / 2
+        y_center = (y_min + y_max) / 2
+
+        padding = 2
+
+        plt.xlim(x_center - range_max / 2 - padding, x_center + range_max / 2 + padding)
+        plt.ylim(y_center - range_max / 2 - padding, y_center + range_max / 2 + padding)
+
+        # formatting
+        plt.gca().set_aspect('equal')
+        plt.xlabel('x')
+        plt.ylabel('y')
+        plt.title('Group Mean Trajectories')
+
+        group_handles = [
+            Line2D([0], [0], color=GROUP_COLORS[j], lw=2.5, alpha=0.5, label=f'Group {j + 1} mean')
+            for j in range(n_groups)
+        ]
+
+        marker_handles = [
+            Line2D([0], [0], marker='o', color='black', markerfacecolor='gray',
+                   markersize=10, linestyle='None', label='Start'),
+            Line2D([0], [0], marker='x', color='black',
+                   markersize=10, linestyle='None', label='End')
+        ]
+
+        plt.legend(
+            handles=group_handles + marker_handles,
+            loc='upper left',
+            bbox_to_anchor=(1.02, 1.0)
+        )
+
+        plt.tight_layout()
+        plt.show()
+
+    def plot_visit_density_maps(visit_counts):
+        n_groups = visit_counts.shape[0]
+        cmap = get_visit_cmap()
+
+        for j in range(n_groups):
+            counts = visit_counts[j].astype(float)
+            total = counts.sum()
+
+            if total > 0:
+                density = counts / total
+            else:
+                density = counts
+
+            masked_density = np.ma.masked_where(density == 0, density)
+
+            plt.figure(figsize=(6, 5))
+            plt.imshow(
+                masked_density.T,
+                origin='lower',
+                aspect='equal',
+                interpolation='nearest',
+                cmap=cmap
+            )
+            plt.colorbar(label='Relative frequency')
+            plt.title(f'Visit Density Map: Group {j + 1}')
+            plt.xlabel('x')
+            plt.ylabel('y')
+            plt.show()
+
+    trajectory_history, territory_history, visit_counts, path_history, territory_snapshots, group_mean_history = simulate_system(centers, radii, N, lattice_size, T, dt, epsilon, f_func, sigmas, simulation_seed)
+
+    def animate_territory_snapshots(territory_snapshots, interval=1200):
+        times = sorted(territory_snapshots.keys())
+        first_eta = territory_snapshots[times[0]]
+        cmap, norm = get_territory_cmap(len(GROUP_COLORS))
+
+        fig, ax = plt.subplots(figsize=(6, 6))
+
+        im = ax.imshow(
+            first_eta.T,
+            origin='lower',
+            aspect='equal',
+            interpolation='nearest',
+            cmap=cmap,
+            norm=norm
+        )
+        ticks = [-1] + list(range(len(GROUP_COLORS)))
+        labels = ['Unclaimed'] + [f'Group {j + 1}' for j in range(len(GROUP_COLORS))]
+        cbar = plt.colorbar(im, ax=ax, ticks=ticks)
+        cbar.set_ticklabels(labels)
+
+        title = ax.set_title(f'Territory at t={times[0]}')
+        ax.set_xlabel('x')
+        ax.set_ylabel('y')
+
+        anim_running = True
+
+        def update(frame):
+            t = times[frame]
+            eta = territory_snapshots[t]
+            im.set_data(eta.T)
+            title.set_text(f'Territory at t={t}')
+            return im, title
+
+
+        anim = FuncAnimation(fig, update, frames=len(times), interval=interval, blit=False)
+        fig._anim = anim
+        def on_click(event):
+            nonlocal anim_running
+            if anim_running:
+                anim.event_source.stop()
+                anim_running = False
+            else:
+                anim.event_source.start()
+                anim_running = True
+
+        fig.canvas.mpl_connect('button_press_event', on_click)
+
+        plt.draw()
+        writer = PillowWriter(fps=2)
+        anim.save("territory_animation.gif", writer=writer)
+
+        plt.show()
+        return anim
+
+    # plot_visit_heatmaps(visit_counts)
+    # plot_territory_snapshots(territory_snapshots)
+    plot_particle_paths(path_history, centers, radii, lattice_size)
+    # plot_group_mean_paths(group_mean_history)
+
+    animation_history = animate_territory_snapshots(territory_snapshots, interval=1000)
+    plot_visit_density_maps(visit_counts)
+
+    def plot_group_3d_density_maps(visit_counts, lattice_size):
+        """
+        Plot one 3D probability density map per group on the same x-y domain
+        and with the same z-axis scale.
+        """
+        n_groups, Lx, Ly = visit_counts.shape
+
+        # normalize to probability densities
+        densities = []
+        max_density = 0.0
+
+        for j in range(n_groups):
+            counts = visit_counts[j].astype(float)
+            total = counts.sum()
+
+            if total > 0:
+                density = counts / total
+            else:
+                density = counts
+
+            densities.append(density)
+            max_density = max(max_density, density.max())
+
+        x = np.arange(Lx)
+        y = np.arange(Ly)
+        X, Y = np.meshgrid(x, y, indexing='ij')
+
+        for j in range(n_groups):
+            density = densities[j]
+
+            xpos = X.ravel()
+            ypos = Y.ravel()
+            zpos = np.zeros_like(xpos, dtype=float)
+
+            dx = 0.8 * np.ones_like(xpos, dtype=float)
+            dy = 0.8 * np.ones_like(ypos, dtype=float)
+            dz = density.ravel()
+
+            # only keep visited cells so the plot is not cluttered
+            mask = dz > 0
+            xpos = xpos[mask]
+            ypos = ypos[mask]
+            zpos = zpos[mask]
+            dx = dx[mask]
+            dy = dy[mask]
+            dz = dz[mask]
+
+            fig = plt.figure(figsize=(9, 7))
+            ax = fig.add_subplot(111, projection='3d')
+
+            cmap = cm.viridis  # or 'plasma', 'inferno', 'turbo'
+            norm = mcolors.Normalize(vmin=0, vmax=max_density)
+
+            colors = cmap(norm(dz))
+
+            ax.bar3d(
+                xpos, ypos, zpos,
+                dx, dy, dz,
+                color=colors,
+                shade=True
+            )
+            mappable = cm.ScalarMappable(norm=norm, cmap=cmap)
+            mappable.set_array([])
+            fig.colorbar(mappable, ax=ax, shrink=0.6, label='Probability')
+            ax.set_xlim(0, lattice_size[0])
+            ax.set_ylim(0, lattice_size[1])
+            ax.set_zlim(0, max_density)
+
+            ax.set_xlabel('x')
+            ax.set_ylabel('y')
+            ax.set_zlabel('Probability')
+            ax.set_title(f'3D Probability Density Map: Group {j + 1}')
+
+            plt.tight_layout()
+            plt.show()
+
+    def plot_group_3d_density_surfaces(visit_counts, lattice_size):
+        """
+        Plot one smooth 3D surface per group using normalized visit counts.
+        """
+        n_groups, Lx, Ly = visit_counts.shape
+
+        densities = []
+        max_density = 0.0
+
+        for j in range(n_groups):
+            counts = visit_counts[j].astype(float)
+            total = counts.sum()
+
+            if total > 0:
+                density = counts / total
+            else:
+                density = counts
+
+            densities.append(density)
+            max_density = max(max_density, density.max())
+
+        x = np.arange(Lx)
+        y = np.arange(Ly)
+        X, Y = np.meshgrid(x, y, indexing='ij')
+        cmap = plt.cm.turbo
+
+        for j in range(n_groups):
+            Z = densities[j]
+
+            fig = plt.figure(figsize=(9, 7))
+            ax = fig.add_subplot(111, projection='3d')
+
+            surf = ax.plot_surface(
+                X, Y, Z,
+                cmap=cmap,
+                vmin=0,
+                vmax=max_density,
+                edgecolor='none'
+            )
+
+            fig.colorbar(surf, ax=ax, shrink=0.6, label='Probability')
+
+            ax.set_xlim(0, lattice_size[0])
+            ax.set_ylim(0, lattice_size[1])
+            ax.set_zlim(0, max_density)
+
+            ax.set_xlabel('x')
+            ax.set_ylabel('y')
+            ax.set_zlabel('Probability')
+            ax.set_title(f'3D Probability Density Surface: Group {j + 1}')
+
+            plt.tight_layout()
+            plt.show()
+
+
+
+    # plot_group_3d_density_maps(visit_counts, lattice_size)
+    # plot_group_3d_density_surfaces(visit_counts, lattice_size)
+if __name__ == '__main__':
+    main()
